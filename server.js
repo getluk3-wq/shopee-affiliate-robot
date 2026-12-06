@@ -5900,7 +5900,7 @@ async function initializeApp() {
         'Erro no agendador.'
       );
     });
-  }, 5000);
+  }, 1000);
 
   schedulerTimer.unref?.();
 
