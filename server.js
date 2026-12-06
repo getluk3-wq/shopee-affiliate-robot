@@ -18,7 +18,6 @@ const {
   initAuthCreds,
   makeCacheableSignalKeyStore,
   Browsers,
-  fetchLatestBaileysVersion
 } = baileys;
 
 
@@ -107,6 +106,73 @@ const pairingCache = new Map();
 const authRegistered = new Map();
 
 const automationLocks = new Set();
+
+// WhatsApp passou a rejeitar com HTTP 405 versões antigas anunciadas pelo
+// fetchLatestBaileysVersion(). Busca a revisão servida atualmente pelo próprio
+// WhatsApp Web, compartilhando cache entre os dois perfis.
+let liveWhatsAppVersionCache = null;
+let liveWhatsAppVersionCacheAt = 0;
+let liveWhatsAppVersionPromise = null;
+
+async function fetchLiveWhatsAppWebVersion(forceRefresh = false) {
+  const now = Date.now();
+
+  if (
+    !forceRefresh &&
+    liveWhatsAppVersionCache &&
+    now - liveWhatsAppVersionCacheAt < 6 * 60 * 60 * 1000
+  ) {
+    return liveWhatsAppVersionCache;
+  }
+
+  if (liveWhatsAppVersionPromise) {
+    return liveWhatsAppVersionPromise;
+  }
+
+  liveWhatsAppVersionPromise = (async () => {
+    const response = await fetch('https://web.whatsapp.com/sw.js', {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Cache-Control': 'no-cache'
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+
+    if (!response.ok) {
+      throw new Error(`WhatsApp Web respondeu HTTP ${response.status} ao consultar a versão.`);
+    }
+
+    const script = await response.text();
+    const match =
+      script.match(/["']?client_revision["']?\\s*[:=]\\s*(\\d+)/i) ||
+      script.match(/client_revision.{0,80}?([0-9]{8,})/i);
+
+    if (!match) {
+      throw new Error('Não foi possível identificar client_revision em web.whatsapp.com/sw.js.');
+    }
+
+    const revision = Number(match[1]);
+
+    if (!Number.isSafeInteger(revision) || revision <= 0) {
+      throw new Error('A revisão retornada pelo WhatsApp Web é inválida.');
+    }
+
+    const version = [2, 3000, revision];
+    liveWhatsAppVersionCache = version;
+    liveWhatsAppVersionCacheAt = Date.now();
+
+    return version;
+  })();
+
+  try {
+    return await liveWhatsAppVersionPromise;
+  } finally {
+    liveWhatsAppVersionPromise = null;
+  }
+}
 
 // Mantém rastreados envios Baileys que demoram além do limite, para não reenviar duplicado.
 const inFlightWhatsAppSends = new Map();
@@ -1897,25 +1963,12 @@ async function startWhatsApp(profile) {
         );
       }
 
-      let version;
+      const version = await fetchLiveWhatsAppWebVersion();
 
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        version = latest.version;
-
-        logger.info(
-          { profile, version },
-          'Versão do WhatsApp obtida.'
-        );
-      } catch (error) {
-        logger.warn(
-          {
-            profile,
-            error: error.message
-          },
-          'Não foi possível consultar a versão mais recente do WhatsApp.'
-        );
-      }
+      logger.info(
+        { profile, version, source: 'web.whatsapp.com/sw.js' },
+        'Versão atual do WhatsApp Web obtida.'
+      );
 
       if (!isCurrentConnection()) {
         throw new Error(
@@ -2147,10 +2200,17 @@ async function startWhatsApp(profile) {
             message: 'Conexão do WhatsApp encerrada.'
           });
 
+          if (statusCode === 405) {
+            // A revisão pode ter sido recusada durante o handshake.
+            // Força nova consulta do WhatsApp Web antes da próxima tentativa.
+            liveWhatsAppVersionCache = null;
+            liveWhatsAppVersionCacheAt = 0;
+          }
+
           scheduleWhatsAppReconnect(
             profile,
             connectionId,
-            conflict ? 30000 : 0
+            conflict || statusCode === 405 ? 30000 : 0
           );
         }
       });
