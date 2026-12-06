@@ -147,7 +147,7 @@ async function fetchLiveWhatsAppWebVersion(forceRefresh = false) {
 
     const script = await response.text();
     const match =
-      script.match(/["']?client_revision["']?\\s*[:=]\\s*(\\d+)/i) ||
+      script.match(/["']?client_revision["']?\s*[:=]\s*(\d+)/i) ||
       script.match(/client_revision.{0,80}?([0-9]{8,})/i);
 
     if (!match) {
