@@ -106,6 +106,7 @@ const pairingCache = new Map();
 const authRegistered = new Map();
 
 const automationLocks = new Set();
+const queueProcessingLocks = new Set();
 
 // WhatsApp passou a rejeitar com HTTP 405 versões antigas anunciadas pelo
 // fetchLatestBaileysVersion(). Busca a revisão servida atualmente pelo próprio
@@ -3420,7 +3421,7 @@ async function fetchShopeeOffersForNiches(
 // PROCESSAMENTO DA FILA DE OFERTAS
 // ======================================================
 
-async function processQueue(profile) {
+async function processQueueInternal(profile) {
   const data = getData(profile);
 
   const now = Date.now();
@@ -3766,6 +3767,25 @@ async function processQueue(profile) {
 }
 
 
+async function processQueue(profile) {
+  if (queueProcessingLocks.has(profile)) {
+    return {
+      ok: false,
+      status: 'waiting',
+      message: 'A fila deste perfil já está sendo processada.'
+    };
+  }
+
+  queueProcessingLocks.add(profile);
+
+  try {
+    return await processQueueInternal(profile);
+  } finally {
+    queueProcessingLocks.delete(profile);
+  }
+}
+
+
 // ======================================================
 // CONFIGURAÇÕES DA AUTOMAÇÃO
 // ======================================================
@@ -3932,35 +3952,8 @@ async function runAutomation(profile) {
     automation.lastRunAt = cycleStartedAt;
     await saveProfile(profile);
 
-    // PRIORIDADE: esvazia a fila que já estava pendente ANTES de consultar
-    // a Shopee. Uma busca lenta ou erro externo não deve segurar ofertas prontas.
-    let preprocessedQueueItems = 0;
-
-    const hasReadyPendingItem = () => data.queue.some(item =>
-      item.status === 'pending' &&
-      (!item.retryAfterAt || (Date.parse(item.retryAfterAt) || 0) <= Date.now())
-    );
-
-    // No máximo uma oferta por ciclo. Todos os grupos compatíveis
-    // recebem esta mesma oferta; a próxima oferta aguarda o intervalo configurado.
-    if (hasReadyPendingItem()) {
-      const pendingResult = await processQueue(profile);
-      preprocessedQueueItems = 1;
-
-      if (pendingResult.status !== 'waiting') {
-        logger.info(
-          { profile, status: pendingResult.status },
-          'Oferta pendente processada neste ciclo; próxima oferta aguardará o intervalo.'
-        );
-      }
-    }
-
-    if (preprocessedQueueItems > 0) {
-      logger.info(
-        { profile, preprocessedQueueItems },
-        'Fila anterior priorizada antes das novas buscas da Shopee.'
-      );
-    }
+    // O envio da fila é executado separadamente pelo agendador.
+    // Assim, buscas lentas na Shopee não bloqueiam ofertas já prontas.
 
     const maxProducts = Math.max(
       1,
@@ -4169,30 +4162,10 @@ async function runAutomation(profile) {
 
     await saveProfile(profile);
 
-    let processed = 0;
-    let sent = 0;
-    let failed = 0;
-    let skipped = 0;
-
-    // Se uma oferta antiga foi processada no início deste ciclo,
-    // não envie outra oferta agora. Respeite um intervalo entre produtos.
-    if (preprocessedQueueItems === 0 && hasReadyPendingItem()) {
-      const result = await processQueue(profile);
-
-      if (result.status !== 'waiting') {
-        processed++;
-
-        if (result.status === 'sent') {
-          sent++;
-        } else if (result.status === 'retry') {
-          failed++;
-        } else if (result.status === 'error') {
-          failed++;
-        } else if (result.status === 'skipped') {
-          skipped++;
-        }
-      }
-    }
+    const processed = 0;
+    const sent = 0;
+    const failed = 0;
+    const skipped = 0;
 
     automation.lastError = null;
     // Conta o intervalo a partir do fim do ciclo para garantir a distância
@@ -4280,11 +4253,35 @@ async function automationSchedulerTick() {
 
       if (!isAutomationActive(automation)) continue;
       if (!isInsideAutomationWindow(automation)) continue;
-      if (automationLocks.has(profile)) continue;
 
       if (getStatus(profile).status !== 'connected') {
         continue;
       }
+
+      // A fila de envio roda independentemente das consultas à Shopee.
+      // Isso evita que uma busca demorada bloqueie ofertas que já estão prontas.
+      const queueIntervalMs = getAutomationIntervalMs(automation);
+      const lastQueueProcessedAt = Date.parse(
+        automation.lastQueueProcessedAt || automation.lastSentAt || ''
+      ) || 0;
+      const queueElapsed = Date.now() - lastQueueProcessedAt;
+      const hasReadyPendingQueueItem = data.queue.some(item =>
+        item.status === 'pending' &&
+        (!item.retryAfterAt || (Date.parse(item.retryAfterAt) || 0) <= Date.now())
+      );
+
+      if (
+        hasReadyPendingQueueItem &&
+        queueElapsed >= queueIntervalMs &&
+        !queueProcessingLocks.has(profile)
+      ) {
+        await processQueue(profile);
+        automation.lastQueueProcessedAt = new Date().toISOString();
+        await saveProfile(profile);
+      }
+
+      // A descoberta de novas ofertas continua respeitando o intervalo próprio.
+      if (automationLocks.has(profile)) continue;
 
       // startTime/endTime definem apenas a janela de funcionamento.
       // A frequência é sempre controlada pelo intervalo escolhido no painel,
