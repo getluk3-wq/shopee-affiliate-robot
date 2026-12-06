@@ -130,41 +130,77 @@ async function fetchLiveWhatsAppWebVersion(forceRefresh = false) {
   }
 
   liveWhatsAppVersionPromise = (async () => {
-    const response = await fetch('https://web.whatsapp.com/sw.js', {
-      method: 'GET',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept': '*/*',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Cache-Control': 'no-cache'
+    const requests = [
+      {
+        url: 'https://web.whatsapp.com/',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Cache-Control': 'no-cache',
+          'Pragma': 'no-cache',
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'none',
+          'Sec-Fetch-User': '?1',
+          'Upgrade-Insecure-Requests': '1'
+        }
       },
-      signal: AbortSignal.timeout(10000)
-    });
+      {
+        url: 'https://web.whatsapp.com/sw.js',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': '*/*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Cache-Control': 'no-cache',
+          'Referer': 'https://web.whatsapp.com/',
+          'Sec-Fetch-Dest': 'serviceworker',
+          'Sec-Fetch-Mode': 'same-origin',
+          'Sec-Fetch-Site': 'same-origin'
+        }
+      }
+    ];
 
-    if (!response.ok) {
-      throw new Error(`WhatsApp Web respondeu HTTP ${response.status} ao consultar a versão.`);
+    let lastError = null;
+
+    for (const request of requests) {
+      try {
+        const response = await fetch(request.url, {
+          method: 'GET',
+          headers: request.headers,
+          signal: AbortSignal.timeout(12000)
+        });
+
+        if (!response.ok) {
+          throw new Error(`WhatsApp Web respondeu HTTP ${response.status} em ${request.url}.`);
+        }
+
+        const body = await response.text();
+        const match =
+          body.match(/["']?client_revision["']?\s*[:=]\s*(\d+)/i) ||
+          body.match(/client_revision.{0,100}?([0-9]{8,})/i);
+
+        if (!match) {
+          throw new Error(`A revisão client_revision não foi encontrada em ${request.url}.`);
+        }
+
+        const revision = Number(match[1]);
+
+        if (!Number.isSafeInteger(revision) || revision <= 0) {
+          throw new Error('A revisão retornada pelo WhatsApp Web é inválida.');
+        }
+
+        const version = [2, 3000, revision];
+        liveWhatsAppVersionCache = version;
+        liveWhatsAppVersionCacheAt = Date.now();
+
+        return version;
+      } catch (error) {
+        lastError = error;
+      }
     }
 
-    const script = await response.text();
-    const match =
-      script.match(/["']?client_revision["']?\s*[:=]\s*(\d+)/i) ||
-      script.match(/client_revision.{0,80}?([0-9]{8,})/i);
-
-    if (!match) {
-      throw new Error('Não foi possível identificar client_revision em web.whatsapp.com/sw.js.');
-    }
-
-    const revision = Number(match[1]);
-
-    if (!Number.isSafeInteger(revision) || revision <= 0) {
-      throw new Error('A revisão retornada pelo WhatsApp Web é inválida.');
-    }
-
-    const version = [2, 3000, revision];
-    liveWhatsAppVersionCache = version;
-    liveWhatsAppVersionCacheAt = Date.now();
-
-    return version;
+    throw lastError || new Error('Não foi possível consultar a versão atual do WhatsApp Web.');
   })();
 
   try {
